@@ -1,0 +1,197 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>Okta login detective</title>
+<style>
+  :root { color-scheme: light dark;
+    --bg: light-dark(#f4f6f5, #131917); --panel: light-dark(#fff, #1b2320); --ink: light-dark(#17211d, #e6edea);
+    --quiet: light-dark(#5a6862, #9baaa3); --line: light-dark(#d5dcd8, #323d38); --accent: light-dark(#0b6b50, #5cc9a3);
+    --on-accent: light-dark(#fff, #0c1a15); --bad: light-dark(#a3341f, #f0917c); }
+  * { box-sizing: border-box; }
+  body { margin: 0; min-height: 100dvh; display: flex; flex-direction: column; background: var(--bg); color: var(--ink); font: 16px/1.55 system-ui, sans-serif; }
+  header, main, form { width: 100%; max-width: 820px; margin: 0 auto; padding: 0 20px; }
+  header { display: flex; flex-wrap: wrap; align-items: center; gap: 4px 16px; padding-block: 18px; border-bottom: 1px solid var(--line); }
+  h1 { font-size: 18px; margin: 0; }
+  header p { margin: 0; flex: 1; color: var(--quiet); font-size: 14px; }
+  main { flex: 1; padding-block: 24px; }
+  button { font: inherit; border: 1px solid var(--line); background: var(--panel); color: var(--ink); border-radius: 8px; padding: 8px 14px; cursor: pointer; }
+  button:hover { border-color: var(--accent); }
+  :focus-visible { outline: 2px solid var(--accent); outline-offset: 2px; }
+  #start h2 { font-size: 24px; line-height: 1.25; margin: 24px 0 6px; text-wrap: balance; }
+  #start p { color: var(--quiet); margin: 0 0 18px; }
+  #start button { display: block; width: 100%; text-align: left; margin-bottom: 8px; }
+  article { margin-bottom: 36px; }
+  .question { font-size: 19px; font-weight: 600; margin: 0 0 12px; overflow-wrap: anywhere; }
+  details { border-left: 3px solid var(--line); padding: 4px 0 4px 14px; font-size: 14px; }
+  details.failed { border-color: var(--bad); }
+  summary { cursor: pointer; overflow-wrap: anywhere; }
+  summary span { color: var(--quiet); }
+  .scroll { overflow-x: auto; margin: 8px 0; }
+  table { border-collapse: collapse; font-size: 13px; }
+  th, td { text-align: left; vertical-align: top; padding: 6px 14px 6px 0; border-bottom: 1px solid var(--line); min-width: 90px; }
+  th { color: var(--quiet); font-weight: 500; }
+  code, .id { font-family: ui-monospace, monospace; font-size: .88em; overflow-wrap: anywhere; }
+  .id { min-width: 290px; }
+  .status { color: var(--quiet); font-size: 14px; margin: 12px 0; }
+  .answer { background: var(--panel); border: 1px solid var(--line); border-radius: 10px; padding: 6px 18px; margin-top: 14px; overflow-wrap: anywhere; }
+  .answer p, .answer ul { margin: 10px 0; } .answer ul { padding-left: 20px; }
+  .check { font-size: 14px; color: var(--quiet); margin: 8px 0 0; }
+  .bad { color: var(--bad); }
+  form { position: sticky; bottom: 0; background: var(--bg); padding-block: 14px 18px; display: flex; gap: 10px; align-items: flex-end; }
+  textarea { flex: 1; min-width: 0; font: inherit; color: inherit; background: var(--panel); border: 1px solid var(--line); border-radius: 8px; padding: 9px 12px; resize: none; height: 68px; }
+  form button { background: var(--accent); color: var(--on-accent); border-color: var(--accent); font-weight: 600; }
+</style>
+</head>
+<body>
+<header>
+  <h1>Okta login detective</h1>
+  <p>{{MODEL}}, read-only log access</p>
+  <button id="new" type="button">New investigation</button>
+</header>
+<main>
+  <section id="start">
+    <h2>What sign-in problem are you looking into?</h2>
+    <p>Name a user, a day, or both. Okta keeps 90 days of logs.</p>
+    <button type="button">Which users failed to sign in today, and why?</button>
+    <button type="button">Were there any failed sign-ins in the last 7 days caused by a policy change?</button>
+    <button type="button">What policy changes did admins make yesterday?</button>
+  </section>
+  <div id="log" aria-live="polite"></div>
+</main>
+<form>
+  <textarea id="question" aria-label="Your question" placeholder="Why couldn't priya@example.com sign in on Monday?"></textarea>
+  <button id="send">Ask</button>
+</form>
+<script>
+const $ = (id) => document.getElementById(id);
+const form = document.querySelector("form");
+let history = [], running = null;
+
+// Log text can be written by an attacker, so it is only ever added as text, never as HTML.
+function el(tag, className, text) {
+  const node = document.createElement(tag);
+  if (className) node.className = className;
+  if (text !== undefined) node.textContent = text;
+  return node;
+}
+
+function addInline(parent, text) {
+  for (const part of text.split(/(\*\*[^*]+\*\*|`[^`]+`)/)) {
+    if (/^\*\*.+\*\*$/.test(part)) parent.append(el("strong", "", part.slice(2, -2)));
+    else if (/^`.+`$/.test(part)) parent.append(el("code", "", part.slice(1, -1)));
+    else parent.append(part);
+  }
+}
+
+function showAnswer(text) {
+  const box = el("div", "answer");
+  let list = null;
+  for (const line of text.split("\n").map((l) => l.trim())) {
+    if (!line) continue;
+    const bullet = line.match(/^[-*]\s+(.*)/);
+    if (bullet) {
+      if (!list) box.append(list = el("ul"));
+      const item = el("li"); addInline(item, bullet[1]); list.append(item);
+    } else {
+      list = null;
+      const heading = line.match(/^#+\s+(.*)/);
+      const p = el("p"); addInline(p, heading ? `**${heading[1].replaceAll("**", "")}**` : line); box.append(p);
+    }
+  }
+  return box;
+}
+
+function showStep({ step, tool, input, result }) {
+  const box = el("details", result.error ? "failed" : "");
+  const inputs = Object.entries(input).map(([k, v]) => `${k}: ${v}`).join(", ");
+  const summary = el("summary");
+  summary.append(el("strong", "", `${step}. ${tool.replaceAll("_", " ")}`), inputs ? ` (${inputs}) ` : " ",
+    el("span", "", result.error ? "failed" : `${result.count} ${result.count === 1 ? "event" : "events"}`));
+  box.append(summary, el("p", result.error ? "bad" : "", result.error ?? `Searched ${result.searched}. ${result.note ?? ""}`));
+  if (result.events?.length) {
+    const table = el("table"), head = el("tr"), scroll = el("div", "scroll");
+    for (const name of ["Time", "Event", "Result", "Reason", "Actor", "IP", "Target", "Event ID"]) head.append(el("th", "", name));
+    table.append(head);
+    for (const e of result.events) {
+      const row = el("tr");
+      for (const v of [e.time, e.type, e.result, e.reason, e.actor, e.ip, e.targets?.join(", ")]) row.append(el("td", "", v ?? "-"));
+      row.append(el("td", "id", e.id)); table.append(row);
+    }
+    scroll.append(table); box.append(scroll);
+  }
+  return box;
+}
+
+function showCheck({ cited, unknown }) {
+  if (unknown.length) return el("p", "check bad", `Don't trust this yet: these event IDs were not in the logs it read: ${unknown.join(", ")}`);
+  if (!cited) return el("p", "check", "No event IDs were cited. Check the steps before relying on this.");
+  return el("p", "check", `${cited} cited event ${cited === 1 ? "ID was" : "IDs were"} found in the logs. The conclusion is still yours to check.`);
+}
+
+async function ask(question) {
+  $("start").hidden = true;
+  const card = el("article"), status = el("p", "status", "Thinking...");
+  card.append(el("h2", "question", question), status);
+  $("log").append(card);
+  status.scrollIntoView({ block: "center" });
+  const mine = running = new AbortController();
+  const began = Date.now();
+  const clock = setInterval(() => status.textContent = `Investigating, ${Math.round((Date.now() - began) / 1000)}s`, 1000);
+  $("send").textContent = "Stop";
+
+  const handle = (msg) => {
+    if (msg.kind === "step") status.before(showStep(msg));
+    if (msg.kind === "error") status.before(el("p", "bad", `Something went wrong: ${msg.message}`));
+    if (msg.kind === "answer") {
+      status.before(showAnswer(msg.answer || "The model returned an empty answer. Ask again."));
+      if (msg.evidence) status.before(showCheck(msg.evidence));
+      // Made-up event IDs must not count as evidence in a follow-up question.
+      const kept = (msg.evidence?.unknown ?? []).reduce((text, id) => text.replaceAll(id, "[unverified ID]"), msg.answer);
+      if (mine === running) history.push({ role: "user", content: question }, { role: "assistant", content: kept });
+    }
+    if (msg.kind !== "step") done = true;
+  };
+  let done = false;
+  try {
+    const res = await fetch("/ask", { method: "POST", signal: mine.signal,
+      headers: { "Content-Type": "application/json" }, body: JSON.stringify({ question, history }) });
+    if (!res.ok) throw new Error(await res.text());
+    const reader = res.body.pipeThrough(new TextDecoderStream()).getReader();
+    let buffer = "";
+    for (;;) {
+      const { value, done: ended } = await reader.read();
+      if (ended) break;
+      const lines = (buffer + value).split("\n");
+      buffer = lines.pop();
+      lines.forEach((line) => handle(JSON.parse(line)));
+    }
+    if (!done) throw new Error("the server stopped before finishing");
+  } catch (err) {
+    status.before(el("p", mine.signal.aborted ? "status" : "bad", mine.signal.aborted ? "Stopped." : `Something went wrong: ${err.message}. Is okta-ui.mjs still running?`));
+  }
+  clearInterval(clock);
+  status.remove();
+  if (mine === running) { running = null; $("send").textContent = "Ask"; }
+}
+
+form.addEventListener("submit", (e) => {
+  e.preventDefault();
+  if (running) return running.abort();
+  const question = $("question").value.trim();
+  if (!question) return $("question").focus();
+  $("question").value = "";
+  ask(question);
+});
+$("question").addEventListener("keydown", (e) => {
+  if (e.key === "Enter" && !e.shiftKey && !e.isComposing) { e.preventDefault(); if (!running) form.requestSubmit(); }
+});
+$("start").addEventListener("click", (e) => { if (e.target.tagName === "BUTTON" && !running) ask(e.target.textContent); });
+$("new").addEventListener("click", () => {
+  running?.abort(); running = null; history = [];
+  $("send").textContent = "Ask"; $("log").replaceChildren(); $("start").hidden = false; $("question").focus();
+});
+</script>
+</body>
+</html>
